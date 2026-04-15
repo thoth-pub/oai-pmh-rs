@@ -1,3 +1,50 @@
+//! Actix Web transport adapter for `oai-pmh-rs`.
+//!
+//! This module provides ready-to-use HTTP handlers that expose the
+//! transport-agnostic OAI-PMH core engine over Actix Web.
+//!
+//! ## Overview
+//!
+//! The adapter maps HTTP requests to OAI-PMH protocol operations by:
+//!
+//! - parsing query parameters and form-encoded POST bodies
+//! - delegating protocol handling to [`crate::core::handle_oai_request`]
+//! - wrapping responses in proper OAI-PMH XML envelopes
+//! - handling protocol and internal errors appropriately
+//!
+//! ## Features
+//!
+//! - GET and POST handlers (`oai_get`, `oai_post`)
+//! - Automatic XML response generation (`text/xml; charset=utf-8`)
+//! - Gzip compression when supported by the client
+//! - Spec-compliant error responses (`badArgument`, etc.)
+//! - Transient error mapping to HTTP `503 Service Unavailable` with `Retry-After`
+//!
+//! ## Usage
+//!
+//! Add the `actix` feature and wire the handlers into your Actix application:
+//!
+//! ```rust,ignore
+//! use actix_web::{web, App, HttpServer};
+//! use oai_pmh_rs::transport::actix::{oai_get, oai_post, AppState};
+//!
+//! HttpServer::new(move || {
+//!     App::new()
+//!         .app_data(web::Data::new(AppState {
+//!             provider: my_provider.clone(),
+//!             retry_after_seconds: 30,
+//!         }))
+//!         .route("/oai", web::get().to(oai_get::<MyProvider>))
+//!         .route("/oai", web::post().to(oai_post::<MyProvider>))
+//! })
+//! ```
+//!
+//! ## Design Notes
+//!
+//! This module is intentionally thin: it performs HTTP-specific concerns
+//! (parameter extraction, headers, compression) while delegating all protocol
+//! behaviour to the core engine.
+
 use std::io::Write;
 
 use actix_web::{http::header, web, HttpRequest, HttpResponse};
@@ -8,12 +55,16 @@ use crate::core::{
     InternalErrorClass, OaiProvider,
 };
 
+/// Shared Actix state for OAI handlers.
 #[derive(Clone)]
 pub struct AppState<P: OaiProvider> {
+    /// Repository/provider adapter implementing core protocol callbacks.
     pub provider: P,
+    /// `Retry-After` value (seconds) used for transient internal errors.
     pub retry_after_seconds: u64,
 }
 
+/// Actix GET handler for OAI requests.
 pub async fn oai_get<P: OaiProvider>(
     request: HttpRequest,
     state: web::Data<AppState<P>>,
@@ -22,6 +73,7 @@ pub async fn oai_get<P: OaiProvider>(
     oai_with_params(request, params, state).await
 }
 
+/// Actix POST handler for OAI requests.
 pub async fn oai_post<P: OaiProvider>(
     request: HttpRequest,
     body: web::Bytes,
