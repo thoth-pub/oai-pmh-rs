@@ -1,3 +1,41 @@
+//! Transport-agnostic OAI-PMH core engine.
+//!
+//! This module implements the full OAI-PMH 2.0 protocol flow, including
+//! request validation, verb dispatch, pagination, filtering, and XML
+//! response rendering. It is designed to be reused across different
+//! transports (HTTP frameworks, background jobs, etc.) and storage layers.
+//!
+//! ## Responsibilities
+//!
+//! - Protocol data models and error types
+//! - [`OaiProvider`] trait for repository integration
+//! - Request parsing and validation (including argument rules and errors)
+//! - Resumption token encoding/decoding and pagination semantics
+//! - Datestamp parsing, normalization, and filtering
+//! - XML rendering for all OAI-PMH responses (success and error envelopes)
+//!
+//! ## Usage
+//!
+//! The core engine is used by:
+//!
+//! 1. Implementing [`OaiProvider`] for your repository or data source
+//! 2. Parsing incoming request parameters into a `HashMap<String, String>`
+//! 3. Calling [`handle_oai_request`] to produce the verb-specific XML fragment
+//! 4. Wrapping the result using [`success_document`] or [`error_document`]
+//!
+//! ## Design
+//!
+//! The core owns all protocol behaviour (including pagination and filtering),
+//! while the provider supplies repository-specific data access.
+//!
+//! This separation ensures:
+//!
+//! - strict adherence to the OAI-PMH specification
+//! - consistent behaviour across different repositories
+//! - minimal duplication of protocol logic
+//! - flexibility in storage and transport implementations
+//!
+
 use std::collections::HashMap;
 
 use async_trait::async_trait;
@@ -6,27 +44,41 @@ use chrono::{DateTime, NaiveDate, Utc};
 use quick_xml::escape::escape;
 use serde::{Deserialize, Serialize};
 
+/// OAI-PMH protocol-level error.
+///
+/// These map to `<error code="...">...</error>` elements in XML responses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolError {
+    /// OAI-PMH error code (`badVerb`, `badArgument`, `idDoesNotExist`, etc.).
     pub code: &'static str,
+    /// Human-readable error message.
     pub message: String,
 }
 
+/// Classification used by transport adapters for internal failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InternalErrorClass {
+    /// Temporary failure (for example upstream timeout), suitable for retry.
     Transient,
+    /// Non-transient failure.
     Fatal,
 }
 
+/// Error returned from provider callbacks.
 #[derive(Debug)]
 pub enum ProviderError<E> {
+    /// Protocol-level OAI error.
     Protocol(ProtocolError),
+    /// Implementation/internal error.
     Internal(E),
 }
 
+/// Error returned by [`handle_oai_request`].
 #[derive(Debug)]
 pub enum HandlerError<E> {
+    /// Protocol-level OAI error.
     Protocol(ProtocolError),
+    /// Implementation/internal error.
     Internal(E),
 }
 
@@ -51,14 +103,19 @@ impl<E> From<ProtocolError> for HandlerError<E> {
     }
 }
 
+/// Supported OAI metadata prefixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MetadataPrefix {
+    /// Dublin Core (`oai_dc`).
     OaiDc,
+    /// OpenAIRE (`oai_openaire`).
     OaiOpenaire,
+    /// MARCXML (`marcxml`).
     MarcXml,
 }
 
 impl MetadataPrefix {
+    /// Returns the OAI wire name for the prefix.
     pub fn as_str(self) -> &'static str {
         match self {
             MetadataPrefix::OaiDc => "oai_dc",
@@ -67,6 +124,7 @@ impl MetadataPrefix {
         }
     }
 
+    /// Returns the schema URL advertised in `ListMetadataFormats`.
     pub fn schema(self) -> &'static str {
         match self {
             MetadataPrefix::OaiDc => "http://www.openarchives.org/OAI/2.0/oai_dc.xsd",
@@ -79,6 +137,7 @@ impl MetadataPrefix {
         }
     }
 
+    /// Returns the XML namespace advertised in `ListMetadataFormats`.
     pub fn namespace(self) -> &'static str {
         match self {
             MetadataPrefix::OaiDc => "http://www.openarchives.org/OAI/2.0/oai_dc/",
@@ -104,27 +163,41 @@ impl TryFrom<&str> for MetadataPrefix {
     }
 }
 
+/// Supported OAI-PMH datestamp granularities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DatestampGranularity {
+    /// `YYYY-MM-DD`
     Day,
+    /// `YYYY-MM-DDThh:mm:ssZ`
     Second,
 }
 
+/// Resumption token payload used for list continuation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumptionToken {
+    /// Current raw source offset.
     pub offset: i64,
+    /// Requested metadata prefix.
     pub metadata_prefix: MetadataPrefix,
+    /// Optional requested set.
     pub set: Option<String>,
+    /// `true` for `ListIdentifiers`, `false` for `ListRecords`.
     pub identifiers_only: bool,
+    /// Optional `from` filter in canonical OAI form.
     pub from: Option<String>,
+    /// Optional `until` filter in canonical OAI form.
     pub until: Option<String>,
+    /// Filter granularity when date filters are present.
     pub granularity: Option<DatestampGranularity>,
+    /// Raw scan cursor for deterministic filtered scans.
     pub scan_offset: Option<i64>,
+    /// Cumulative number of records returned so far.
     pub returned_count: Option<i64>,
 }
 
 const LIST_PAGE_LIMIT: i64 = 50;
 
+/// Data required for rendering an `Identify` response.
 #[derive(Debug, Clone)]
 pub struct IdentifyData {
     pub repository_name: String,
@@ -141,6 +214,7 @@ pub struct IdentifyData {
     pub descriptions: Vec<String>,
 }
 
+/// Data required for rendering a `set` in `ListSets`.
 #[derive(Debug, Clone)]
 pub struct SetRecord {
     pub spec: String,
@@ -148,6 +222,7 @@ pub struct SetRecord {
     pub description_xml: Option<String>,
 }
 
+/// Header information for one OAI record.
 #[derive(Debug, Clone)]
 pub struct RecordHeader {
     pub identifier: String,
@@ -156,6 +231,7 @@ pub struct RecordHeader {
     pub about_xml: Vec<String>,
 }
 
+/// Internal list-page representation used by the core renderer.
 #[derive(Debug, Clone)]
 pub struct RecordPage {
     pub records: Vec<RecordHeader>,
@@ -165,40 +241,58 @@ pub struct RecordPage {
     pub terminal_resumption_token: bool,
 }
 
+/// Repository adapter contract for the OAI-PMH core engine.
+///
+/// The provider exposes repository operations and list *source* primitives.
+/// Core owns list pagination/token semantics, date filtering, and XML protocol envelopes.
 #[async_trait]
 pub trait OaiProvider: Clone + Send + Sync + 'static {
+    /// Provider/internal error type.
     type Error: std::fmt::Display + Send + Sync + 'static;
+    /// One source row/item used to build list responses.
     type ListEntry: Send + Sync;
 
+    /// Public base URL for this repository.
     fn repository_url(&self) -> String;
 
+    /// Returns data for `Identify`.
     async fn identify(&self) -> Result<IdentifyData, ProviderError<Self::Error>>;
 
+    /// Returns available metadata prefixes.
+    ///
+    /// If `identifier` is present, this should return item-level available formats.
     async fn list_metadata_formats(
         &self,
         identifier: Option<&str>,
     ) -> Result<Vec<MetadataPrefix>, ProviderError<Self::Error>>;
 
+    /// Returns all sets supported by the repository.
     async fn list_sets(&self) -> Result<Vec<SetRecord>, ProviderError<Self::Error>>;
 
+    /// Returns a record header for `GetRecord`.
     async fn get_record_header(
         &self,
         identifier: &str,
         metadata_prefix: MetadataPrefix,
     ) -> Result<RecordHeader, ProviderError<Self::Error>>;
 
+    /// Returns metadata XML fragment for one record.
     async fn get_record_metadata(
         &self,
         identifier: &str,
         metadata_prefix: MetadataPrefix,
     ) -> Result<String, ProviderError<Self::Error>>;
 
+    /// Returns source item count for list verbs.
+    ///
+    /// `set` is the raw set spec from request/token.
     async fn list_source_count(
         &self,
         metadata_prefix: MetadataPrefix,
         set: Option<&str>,
     ) -> Result<i64, ProviderError<Self::Error>>;
 
+    /// Returns source items in deterministic order for `offset..offset+limit`.
     async fn list_source_batch(
         &self,
         metadata_prefix: MetadataPrefix,
@@ -207,14 +301,19 @@ pub trait OaiProvider: Clone + Send + Sync + 'static {
         limit: i64,
     ) -> Result<Vec<Self::ListEntry>, ProviderError<Self::Error>>;
 
+    /// Maps one source entry to an OAI record header.
     fn list_entry_header(&self, entry: &Self::ListEntry) -> RecordHeader;
 
+    /// Returns whether the entry can be disseminated in the requested prefix.
     async fn list_entry_disseminatable(
         &self,
         entry: &Self::ListEntry,
         metadata_prefix: MetadataPrefix,
     ) -> Result<bool, ProviderError<Self::Error>>;
 
+    /// Controls whether `completeListSize` is emitted for list responses.
+    ///
+    /// The default omits `completeListSize` whenever date filtering is active.
     fn include_complete_list_size(
         &self,
         _metadata_prefix: MetadataPrefix,
@@ -223,18 +322,25 @@ pub trait OaiProvider: Clone + Send + Sync + 'static {
         !date_filter_active
     }
 
+    /// Classifies an internal error for transport-level response mapping.
     fn classify_internal_error(&self, error: &Self::Error) -> InternalErrorClass;
 }
 
+/// Parsed form/query parameters used by transport adapters.
 #[derive(Debug, Default, Clone)]
 pub struct ParsedParams {
+    /// Last value for each unique parameter key.
     pub values: HashMap<String, String>,
+    /// Whether any argument key was repeated in request input.
     pub has_repeated: bool,
 }
 
+/// Parsed list-request state derived from request parameters.
 #[derive(Debug, Clone)]
 pub struct ParsedListRequest {
+    /// Initial or resumed token state.
     pub token: ResumptionToken,
+    /// `true` when request was resumed via `resumptionToken`.
     pub resumed: bool,
 }
 
@@ -242,6 +348,7 @@ type DatestampFilter = (Option<String>, Option<String>, Option<DatestampGranular
 type DatestampBounds = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
 
 impl ParsedParams {
+    /// Merges form/query param maps and preserves repeated-argument detection.
     pub fn merge(&mut self, other: ParsedParams) {
         self.has_repeated = self.has_repeated || other.has_repeated;
         for (key, value) in other.values {
@@ -252,6 +359,7 @@ impl ParsedParams {
     }
 }
 
+/// Parses URL form-encoded input into [`ParsedParams`].
 pub fn parse_form_encoded(input: &str) -> ParsedParams {
     let mut parsed = ParsedParams::default();
     for (key, value) in url::form_urlencoded::parse(input.as_bytes()) {
@@ -266,11 +374,16 @@ pub fn parse_form_encoded(input: &str) -> ParsedParams {
     parsed
 }
 
+/// Encodes a [`ResumptionToken`] as URL-safe base64 JSON.
 pub fn encode_resumption_token(token: ResumptionToken) -> String {
     URL_SAFE_NO_PAD
         .encode(serde_json::to_vec(&token).expect("resumption token should serialize into JSON"))
 }
 
+/// Decodes a resumption token payload.
+///
+/// Decoding is backward-compatible for previously issued tokens where optional fields
+/// are absent.
 pub fn decode_resumption_token(value: &str) -> Result<ResumptionToken, ProtocolError> {
     let bytes = URL_SAFE_NO_PAD.decode(value).map_err(|_| ProtocolError {
         code: "badResumptionToken",
@@ -282,6 +395,10 @@ pub fn decode_resumption_token(value: &str) -> Result<ResumptionToken, ProtocolE
     })
 }
 
+/// Handles one OAI-PMH request using parsed arguments and provider callbacks.
+///
+/// Returns the verb body XML fragment; transport adapters should wrap it with
+/// [`success_document`] or [`error_document`] as appropriate.
 pub async fn handle_oai_request<P: OaiProvider>(
     params: &HashMap<String, String>,
     provider: &P,
@@ -954,6 +1071,9 @@ fn bad_verb(message: &str) -> ProtocolError {
     }
 }
 
+/// Builds a full OAI-PMH success XML envelope for a rendered verb body.
+///
+/// `body` should contain only the verb-specific inner fragment (for example `<Identify>...</Identify>`).
 pub fn success_document(
     repository_url: &str,
     params: &HashMap<String, String>,
@@ -969,6 +1089,9 @@ pub fn success_document(
     )
 }
 
+/// Builds a full OAI-PMH error XML envelope.
+///
+/// For `badVerb` and `badArgument`, request attributes are omitted as required by OAI-PMH.
 pub fn error_document(
     repository_url: &str,
     params: &HashMap<String, String>,
