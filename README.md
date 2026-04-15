@@ -4,81 +4,140 @@
 [![Docs.rs](https://docs.rs/oai-pmh-rs/badge.svg)](https://docs.rs/oai-pmh-rs)
 [![License](https://img.shields.io/crates/l/oai-pmh-rs.svg)](https://github.com/thoth-pub/oai-pmh-rs)
 
-A robust, spec-compliant implementation of the OAI-PMH 2.0 (Open Archives Initiative Protocol for Metadata Harvesting) for Rust.
+A reusable, spec-compliant OAI-PMH 2.0 implementation for Rust.
 
-This crate provides a reusable, transport-agnostic protocol engine with optional Actix Web integration.
+## Architecture At A Glance
 
-The crate cleanly separates protocol behaviour from repository-specific data access, allowing the same OAI-PMH implementation to be reused across multiple services and applications.
+- `oai_pmh_rs::core`
+  - Transport-agnostic OAI-PMH protocol engine
+  - Request validation, list semantics, resumption token lifecycle, XML response body/envelope helpers
+  - `OaiProvider` trait for repository-specific behavior
+- `oai_pmh_rs::transport::actix` (feature-gated)
+  - Actix GET/POST handlers
+  - `text/xml` responses, optional gzip (`Accept-Encoding: gzip`)
+  - Transient internal failures mapped to HTTP `503 Service Unavailable` + `Retry-After`
 
 ## Features
 
-- Full OAI-PMH verb support:
-  - `Identify`
-  - `ListMetadataFormats`
-  - `ListSets`
-  - `GetRecord`
-  - `ListIdentifiers`
-  - `ListRecords`
-- Transport-agnostic core protocol engine
-- Spec-compliant request validation and error handling (`badVerb`, `badArgument`, etc.)
-- Resumption token handling
-- Datestamp filtering (from/until)
-- XML response generation (success and error envelopes)
-- Optional Actix Web integration (`actix` feature)
-- Designed for composability and reuse across repositories
-
-## Crate Layout
-
-- `oai_pmh::core` — transport-agnostic protocol logic and provider trait
-- `oai_pmh::transport::actix` — feature-gated HTTP adapter for Actix Web
+- Full verb support: `Identify`, `ListMetadataFormats`, `ListSets`, `GetRecord`, `ListIdentifiers`, `ListRecords`
+- Protocol error semantics (`badVerb`, `badArgument`, `badResumptionToken`, etc.)
+- Core-owned list semantics:
+  - date filtering (`from` / `until`)
+  - cursor and continuation behavior
+  - token encoding/decoding (including backward-compatible decode for legacy tokens missing optional fields)
+- XML envelope generation helpers
+- Optional Actix integration via `actix` feature
 
 ## Cargo Features
 
 - Default features: none
-- `actix`: enables Actix Web handlers and gzip response support
+- `actix`: enables Actix adapter (`transport::actix`) and gzip response support
 
-## Quick Start (Core)
+## Core Usage (0.2.x)
 
-Implement `OaiProvider` for your repository adapter, then call `handle_oai_request`:
+Implement `OaiProvider` and call `handle_oai_request`.
 
 ```rust
-use oai_pmh::core::{handle_oai_request, OaiProvider};
 use std::collections::HashMap;
+use oai_pmh_rs::core::handle_oai_request;
 
-// 1) Implement OaiProvider for your adapter type.
-// 2) Build request params from query/body.
-// 3) Call handle_oai_request(&params, &provider).
+// params normally come from query/body parsing.
+let mut params = HashMap::new();
+params.insert("verb".to_string(), "Identify".to_string());
+
+// provider: impl OaiProvider
+// let body_xml = handle_oai_request(&params, &provider).await?;
 ```
 
-## Quick Start (Actix)
+Provider responsibilities in `0.2.x`:
 
-Enable the `actix` feature and wire handlers:
+- Record and set operations: `identify`, `list_metadata_formats`, `list_sets`, `get_record_header`, `get_record_metadata`
+- List source primitives (core builds pagination/tokens on top):
+  - `list_source_count(metadata_prefix, set)`
+  - `list_source_batch(metadata_prefix, set, offset, limit)`
+  - `list_entry_header(entry)`
+  - `list_entry_disseminatable(entry, metadata_prefix)`
+- Internal error classification: `classify_internal_error`
+
+Useful helpers:
+
+- `handle_oai_request`
+- `encode_resumption_token` / `decode_resumption_token`
+- `success_document` / `error_document`
+
+## Actix Quick Start
 
 ```toml
 [dependencies]
-oai-pmh-rs = { version = "0.1", features = ["actix"] }
+actix-web = "4"
+oai-pmh-rs = { version = "0.2", features = ["actix"] }
 ```
 
 ```rust
-use actix_web::web;
-use oai_pmh::transport::actix::{oai_get, oai_post, AppState};
+use actix_web::{web, App, HttpServer};
+use oai_pmh_rs::transport::actix::{oai_get, oai_post, AppState};
 
-// AppState holds your OaiProvider implementation and retry-after config.
-let _state = web::Data::new(AppState {
-    provider: my_provider,
+// provider: impl OaiProvider + Clone
+let state = web::Data::new(AppState {
+    provider,
     retry_after_seconds: 30,
 });
+
+HttpServer::new(move || {
+    App::new()
+        .app_data(state.clone())
+        .service(
+            web::resource("/")
+                .route(web::get().to(oai_get))
+                .route(web::post().to(oai_post)),
+        )
+});
+```
+
+Expected HTTP behavior with the Actix adapter:
+
+- Successful protocol responses: HTTP `200` with `text/xml; charset=utf-8`
+- Protocol errors (`badArgument`, `badVerb`, etc.): OAI XML error response with HTTP `200`
+- Transient internal failures: HTTP `503` with `Retry-After`
+- Gzip: enabled when `Accept-Encoding` includes `gzip`
+
+## Migration From 0.1.x
+
+`0.2.x` moves list/token orchestration into core and changes `OaiProvider` accordingly.
+
+Removed from provider:
+
+- `list_records(...)`
+- `decode_resumption_token(...)`
+
+Added to provider:
+
+- associated type: `type ListEntry`
+- `list_source_count(...)`
+- `list_source_batch(...)`
+- `list_entry_header(...)`
+- `list_entry_disseminatable(...)`
+- optional override: `include_complete_list_size(...)`
+
+Core now provides the canonical token helpers:
+
+- `encode_resumption_token(...)`
+- `decode_resumption_token(...)`
+
+## Runnable Examples
+
+- `examples/core_minimal.rs` — core-only in-memory provider example
+- `examples/actix_server.rs` — minimal Actix integration example
+
+Both compile with:
+
+```bash
+cargo check --examples --all-features
 ```
 
 ## Minimum Supported Rust Version (MSRV)
 
-This crate targets Rust 1.78 and above.
-
-## Notes
-
-- Metadata payloads are treated as XML fragments; format-specific mapping is handled by host applications
-- Repository-specific extensions (for example custom `Identify` descriptions) are provided via the `OaiProvider` implementation
-- This crate focuses on protocol correctness and composability rather than storage concerns
+Rust `1.80`+
 
 ## License
 
