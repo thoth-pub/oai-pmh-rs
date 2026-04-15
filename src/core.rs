@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, NaiveDate, Utc};
 use quick_xml::escape::escape;
 use serde::{Deserialize, Serialize};
@@ -122,6 +123,8 @@ pub struct ResumptionToken {
     pub returned_count: Option<i64>,
 }
 
+const LIST_PAGE_LIMIT: i64 = 50;
+
 #[derive(Debug, Clone)]
 pub struct IdentifyData {
     pub repository_name: String,
@@ -165,6 +168,7 @@ pub struct RecordPage {
 #[async_trait]
 pub trait OaiProvider: Clone + Send + Sync + 'static {
     type Error: std::fmt::Display + Send + Sync + 'static;
+    type ListEntry: Send + Sync;
 
     fn repository_url(&self) -> String;
 
@@ -189,13 +193,35 @@ pub trait OaiProvider: Clone + Send + Sync + 'static {
         metadata_prefix: MetadataPrefix,
     ) -> Result<String, ProviderError<Self::Error>>;
 
-    async fn list_records(
+    async fn list_source_count(
         &self,
-        token: &ResumptionToken,
-        resumed: bool,
-    ) -> Result<RecordPage, ProviderError<Self::Error>>;
+        metadata_prefix: MetadataPrefix,
+        set: Option<&str>,
+    ) -> Result<i64, ProviderError<Self::Error>>;
 
-    fn decode_resumption_token(&self, value: &str) -> Result<ResumptionToken, ProtocolError>;
+    async fn list_source_batch(
+        &self,
+        metadata_prefix: MetadataPrefix,
+        set: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<Self::ListEntry>, ProviderError<Self::Error>>;
+
+    fn list_entry_header(&self, entry: &Self::ListEntry) -> RecordHeader;
+
+    async fn list_entry_disseminatable(
+        &self,
+        entry: &Self::ListEntry,
+        metadata_prefix: MetadataPrefix,
+    ) -> Result<bool, ProviderError<Self::Error>>;
+
+    fn include_complete_list_size(
+        &self,
+        _metadata_prefix: MetadataPrefix,
+        date_filter_active: bool,
+    ) -> bool {
+        !date_filter_active
+    }
 
     fn classify_internal_error(&self, error: &Self::Error) -> InternalErrorClass;
 }
@@ -213,6 +239,7 @@ pub struct ParsedListRequest {
 }
 
 type DatestampFilter = (Option<String>, Option<String>, Option<DatestampGranularity>);
+type DatestampBounds = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
 
 impl ParsedParams {
     pub fn merge(&mut self, other: ParsedParams) {
@@ -237,6 +264,22 @@ pub fn parse_form_encoded(input: &str) -> ParsedParams {
         }
     }
     parsed
+}
+
+pub fn encode_resumption_token(token: ResumptionToken) -> String {
+    URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(&token).expect("resumption token should serialize into JSON"))
+}
+
+pub fn decode_resumption_token(value: &str) -> Result<ResumptionToken, ProtocolError> {
+    let bytes = URL_SAFE_NO_PAD.decode(value).map_err(|_| ProtocolError {
+        code: "badResumptionToken",
+        message: "Invalid resumptionToken".to_string(),
+    })?;
+    serde_json::from_slice(&bytes).map_err(|_| ProtocolError {
+        code: "badResumptionToken",
+        message: "Invalid resumptionToken".to_string(),
+    })
 }
 
 pub async fn handle_oai_request<P: OaiProvider>(
@@ -299,8 +342,8 @@ pub async fn handle_oai_request<P: OaiProvider>(
         }
         "ListIdentifiers" => {
             validate_list_verb(params)?;
-            let parsed = parse_list_token(provider, params, true)?;
-            let page = provider.list_records(&parsed.token, parsed.resumed).await?;
+            let parsed = parse_list_token(params, true)?;
+            let page = list_records(provider, &parsed.token, parsed.resumed).await?;
             if page.records.is_empty() && !parsed.resumed {
                 return Err(ProtocolError {
                     code: "noRecordsMatch",
@@ -312,8 +355,8 @@ pub async fn handle_oai_request<P: OaiProvider>(
         }
         "ListRecords" => {
             validate_list_verb(params)?;
-            let parsed = parse_list_token(provider, params, false)?;
-            let page = provider.list_records(&parsed.token, parsed.resumed).await?;
+            let parsed = parse_list_token(params, false)?;
+            let page = list_records(provider, &parsed.token, parsed.resumed).await?;
             if page.records.is_empty() && !parsed.resumed {
                 return Err(ProtocolError {
                     code: "noRecordsMatch",
@@ -327,6 +370,212 @@ pub async fn handle_oai_request<P: OaiProvider>(
             "Unknown verb {other}"
         )))),
     }
+}
+
+async fn list_records<P: OaiProvider>(
+    provider: &P,
+    token: &ResumptionToken,
+    resumed: bool,
+) -> Result<RecordPage, HandlerError<P::Error>> {
+    let set = token.set.as_deref();
+    let total = provider
+        .list_source_count(token.metadata_prefix, set)
+        .await?;
+    let bounds = build_datestamp_bounds(token)?;
+    let date_filter_active = bounds.is_some();
+    let mut records = Vec::new();
+    let mut raw_offset = token.scan_offset.unwrap_or(token.offset);
+    let returned_count = token.returned_count.unwrap_or(token.offset);
+
+    while raw_offset < total && records.len() < LIST_PAGE_LIMIT as usize {
+        let batch = provider
+            .list_source_batch(token.metadata_prefix, set, raw_offset, LIST_PAGE_LIMIT)
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+
+        let batch_len = batch.len() as i64;
+        let mut consumed = 0i64;
+        for entry in batch {
+            consumed += 1;
+            let header = provider.list_entry_header(&entry);
+            if !matches_datestamp_filter(&header.datestamp, bounds.as_ref()) {
+                continue;
+            }
+            if !provider
+                .list_entry_disseminatable(&entry, token.metadata_prefix)
+                .await?
+            {
+                continue;
+            }
+            records.push(header);
+            if records.len() == LIST_PAGE_LIMIT as usize {
+                break;
+            }
+        }
+        raw_offset += consumed;
+
+        if consumed < batch_len {
+            break;
+        }
+    }
+
+    let has_next_page = if raw_offset < total && !records.is_empty() {
+        has_more_matching_records(provider, token, raw_offset, total, bounds.as_ref()).await?
+    } else {
+        false
+    };
+
+    let next_token = has_next_page.then(|| {
+        encode_resumption_token(ResumptionToken {
+            offset: raw_offset,
+            metadata_prefix: token.metadata_prefix,
+            set: token.set.clone(),
+            identifiers_only: token.identifiers_only,
+            from: token.from.clone(),
+            until: token.until.clone(),
+            granularity: token.granularity,
+            scan_offset: Some(raw_offset),
+            returned_count: Some(returned_count + records.len() as i64),
+        })
+    });
+
+    let terminal_resumption_token = resumed && next_token.is_none();
+    Ok(RecordPage {
+        records,
+        cursor: returned_count,
+        complete_list_size: provider
+            .include_complete_list_size(token.metadata_prefix, date_filter_active)
+            .then_some(total),
+        next_token,
+        terminal_resumption_token,
+    })
+}
+
+async fn has_more_matching_records<P: OaiProvider>(
+    provider: &P,
+    token: &ResumptionToken,
+    mut raw_offset: i64,
+    total: i64,
+    bounds: Option<&DatestampBounds>,
+) -> Result<bool, HandlerError<P::Error>> {
+    let set = token.set.as_deref();
+
+    while raw_offset < total {
+        let batch = provider
+            .list_source_batch(token.metadata_prefix, set, raw_offset, LIST_PAGE_LIMIT)
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        raw_offset += batch.len() as i64;
+
+        for entry in batch {
+            let header = provider.list_entry_header(&entry);
+            if !matches_datestamp_filter(&header.datestamp, bounds) {
+                continue;
+            }
+            if provider
+                .list_entry_disseminatable(&entry, token.metadata_prefix)
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
+fn build_datestamp_bounds(
+    token: &ResumptionToken,
+) -> Result<Option<DatestampBounds>, ProtocolError> {
+    if token.from.is_none() && token.until.is_none() {
+        return Ok(None);
+    }
+
+    let granularity = token.granularity.ok_or_else(|| ProtocolError {
+        code: "badResumptionToken",
+        message: "Invalid resumptionToken".to_string(),
+    })?;
+
+    let from = token
+        .from
+        .as_deref()
+        .map(|value| parse_datestamp_boundary(value, granularity, true))
+        .transpose()?;
+    let until = token
+        .until
+        .as_deref()
+        .map(|value| parse_datestamp_boundary(value, granularity, false))
+        .transpose()?;
+
+    Ok(Some((from, until)))
+}
+
+fn parse_datestamp_boundary(
+    value: &str,
+    granularity: DatestampGranularity,
+    is_from: bool,
+) -> Result<DateTime<Utc>, ProtocolError> {
+    match granularity {
+        DatestampGranularity::Day => {
+            let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| ProtocolError {
+                code: "badResumptionToken",
+                message: "Invalid resumptionToken".to_string(),
+            })?;
+            let canonical = if is_from {
+                format!("{date}T00:00:00Z")
+            } else {
+                format!("{date}T23:59:59Z")
+            };
+            DateTime::parse_from_rfc3339(&canonical)
+                .map(|datetime| datetime.with_timezone(&Utc))
+                .map_err(|_| ProtocolError {
+                    code: "badResumptionToken",
+                    message: "Invalid resumptionToken".to_string(),
+                })
+        }
+        DatestampGranularity::Second => DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%SZ")
+            .map(|datetime| datetime.with_timezone(&Utc))
+            .map_err(|_| ProtocolError {
+                code: "badResumptionToken",
+                message: "Invalid resumptionToken".to_string(),
+            }),
+    }
+}
+
+fn parse_record_datestamp(value: &str) -> Option<DateTime<Utc>> {
+    if let Ok(datetime) = DateTime::parse_from_rfc3339(value) {
+        return Some(datetime.with_timezone(&Utc));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
+        return DateTime::parse_from_rfc3339(&format!("{date}T00:00:00Z"))
+            .ok()
+            .map(|datetime| datetime.with_timezone(&Utc));
+    }
+    None
+}
+
+fn matches_datestamp_filter(datestamp: &str, bounds: Option<&DatestampBounds>) -> bool {
+    let Some(bounds) = bounds else {
+        return true;
+    };
+    let Some(datestamp) = parse_record_datestamp(datestamp) else {
+        return false;
+    };
+    if let Some(from) = bounds.0 {
+        if datestamp < from {
+            return false;
+        }
+    }
+    if let Some(until) = bounds.1 {
+        if datestamp > until {
+            return false;
+        }
+    }
+    true
 }
 
 fn render_identify(data: &IdentifyData) -> String {
@@ -502,8 +751,7 @@ fn validate_list_verb(params: &HashMap<String, String>) -> Result<(), ProtocolEr
     )
 }
 
-fn parse_list_token<P: OaiProvider>(
-    provider: &P,
+fn parse_list_token(
     params: &HashMap<String, String>,
     identifiers_only: bool,
 ) -> Result<ParsedListRequest, ProtocolError> {
@@ -513,12 +761,7 @@ fn parse_list_token<P: OaiProvider>(
                 "resumptionToken cannot be combined with other arguments",
             ));
         }
-        let mut token = provider
-            .decode_resumption_token(value)
-            .map_err(|_| ProtocolError {
-                code: "badResumptionToken",
-                message: "Invalid resumptionToken".to_string(),
-            })?;
+        let mut token = decode_resumption_token(value)?;
         if token.identifiers_only != identifiers_only {
             return Err(ProtocolError {
                 code: "badResumptionToken",
@@ -796,6 +1039,173 @@ fn push_text_element(xml: &mut String, name: &str, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt;
+
+    #[derive(Debug, Clone)]
+    struct MockError;
+
+    impl fmt::Display for MockError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "mock error")
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct MockEntry {
+        identifier: String,
+        datestamp: String,
+        set_spec: String,
+        disseminatable: bool,
+        metadata: String,
+    }
+
+    #[derive(Clone)]
+    struct MockProvider {
+        entries: Vec<MockEntry>,
+        include_complete: bool,
+    }
+
+    #[async_trait]
+    impl OaiProvider for MockProvider {
+        type Error = MockError;
+        type ListEntry = MockEntry;
+
+        fn repository_url(&self) -> String {
+            "https://example.org/oai".to_string()
+        }
+
+        async fn identify(&self) -> Result<IdentifyData, ProviderError<Self::Error>> {
+            Ok(IdentifyData {
+                repository_name: "Example Repository".to_string(),
+                base_url: self.repository_url(),
+                admin_email: "support@example.org".to_string(),
+                earliest_datestamp: "2024-01-01T00:00:00Z".to_string(),
+                deleted_record: "no".to_string(),
+                granularity: "YYYY-MM-DDThh:mm:ssZ".to_string(),
+                compressions: vec!["gzip".to_string()],
+                identifier_scheme: "oai".to_string(),
+                repository_identifier: "example.org".to_string(),
+                identifier_delimiter: ":".to_string(),
+                sample_identifier: "oai:example.org:123".to_string(),
+                descriptions: Vec::new(),
+            })
+        }
+
+        async fn list_metadata_formats(
+            &self,
+            _identifier: Option<&str>,
+        ) -> Result<Vec<MetadataPrefix>, ProviderError<Self::Error>> {
+            Ok(vec![MetadataPrefix::OaiDc])
+        }
+
+        async fn list_sets(&self) -> Result<Vec<SetRecord>, ProviderError<Self::Error>> {
+            Ok(Vec::new())
+        }
+
+        async fn get_record_header(
+            &self,
+            identifier: &str,
+            _metadata_prefix: MetadataPrefix,
+        ) -> Result<RecordHeader, ProviderError<Self::Error>> {
+            let entry = self
+                .entries
+                .iter()
+                .find(|entry| entry.identifier == identifier)
+                .expect("record exists");
+            Ok(self.list_entry_header(entry))
+        }
+
+        async fn get_record_metadata(
+            &self,
+            identifier: &str,
+            _metadata_prefix: MetadataPrefix,
+        ) -> Result<String, ProviderError<Self::Error>> {
+            let entry = self
+                .entries
+                .iter()
+                .find(|entry| entry.identifier == identifier)
+                .expect("record exists");
+            Ok(entry.metadata.clone())
+        }
+
+        async fn list_source_count(
+            &self,
+            _metadata_prefix: MetadataPrefix,
+            set: Option<&str>,
+        ) -> Result<i64, ProviderError<Self::Error>> {
+            Ok(self
+                .entries
+                .iter()
+                .filter(|entry| set.is_none_or(|set| set == entry.set_spec))
+                .count() as i64)
+        }
+
+        async fn list_source_batch(
+            &self,
+            _metadata_prefix: MetadataPrefix,
+            set: Option<&str>,
+            offset: i64,
+            limit: i64,
+        ) -> Result<Vec<Self::ListEntry>, ProviderError<Self::Error>> {
+            let filtered: Vec<_> = self
+                .entries
+                .iter()
+                .filter(|entry| set.is_none_or(|set| set == entry.set_spec))
+                .cloned()
+                .collect();
+            Ok(filtered
+                .into_iter()
+                .skip(offset.max(0) as usize)
+                .take(limit.max(0) as usize)
+                .collect())
+        }
+
+        fn list_entry_header(&self, entry: &Self::ListEntry) -> RecordHeader {
+            RecordHeader {
+                identifier: entry.identifier.clone(),
+                datestamp: entry.datestamp.clone(),
+                set_spec: entry.set_spec.clone(),
+                about_xml: Vec::new(),
+            }
+        }
+
+        async fn list_entry_disseminatable(
+            &self,
+            entry: &Self::ListEntry,
+            _metadata_prefix: MetadataPrefix,
+        ) -> Result<bool, ProviderError<Self::Error>> {
+            Ok(entry.disseminatable)
+        }
+
+        fn include_complete_list_size(
+            &self,
+            _metadata_prefix: MetadataPrefix,
+            _date_filter_active: bool,
+        ) -> bool {
+            self.include_complete
+        }
+
+        fn classify_internal_error(&self, _error: &Self::Error) -> InternalErrorClass {
+            InternalErrorClass::Fatal
+        }
+    }
+
+    fn mock_provider(entries: Vec<MockEntry>) -> MockProvider {
+        MockProvider {
+            entries,
+            include_complete: true,
+        }
+    }
+
+    fn entry(id: usize, day: usize, disseminatable: bool) -> MockEntry {
+        MockEntry {
+            identifier: format!("oai:example.org:{id}"),
+            datestamp: format!("2024-01-{day:02}T10:00:00Z"),
+            set_spec: "default-set".to_string(),
+            disseminatable,
+            metadata: "<dc:title>Example</dc:title>".to_string(),
+        }
+    }
 
     #[test]
     fn parse_form_detects_repeated_arguments() {
@@ -811,5 +1221,118 @@ mod tests {
         params.insert("foo".to_string(), "bar".to_string());
         let xml = error_document("https://example.org/oai", &params, "badArgument", "Invalid");
         assert!(xml.contains("<request>https://example.org/oai</request>"));
+    }
+
+    #[test]
+    fn resumption_token_round_trip_and_legacy_decode() {
+        let token = ResumptionToken {
+            offset: 100,
+            metadata_prefix: MetadataPrefix::OaiDc,
+            set: Some("test-set".to_string()),
+            identifiers_only: true,
+            from: Some("2024-01-01".to_string()),
+            until: Some("2024-12-31".to_string()),
+            granularity: Some(DatestampGranularity::Day),
+            scan_offset: Some(120),
+            returned_count: Some(50),
+        };
+        let encoded = encode_resumption_token(token.clone());
+        let decoded = decode_resumption_token(&encoded).expect("decode token");
+        assert_eq!(decoded, token);
+
+        let legacy_json = r#"{"offset":7,"metadata_prefix":"OaiDc","set":null,"identifiers_only":true,"from":null,"until":null,"granularity":null,"scan_offset":7}"#;
+        let legacy_encoded = URL_SAFE_NO_PAD.encode(legacy_json.as_bytes());
+        let legacy = decode_resumption_token(&legacy_encoded).expect("legacy token decodes");
+        assert_eq!(legacy.offset, 7);
+        assert_eq!(legacy.scan_offset, Some(7));
+        assert_eq!(legacy.returned_count, None);
+    }
+
+    #[test]
+    fn filtered_pagination_uses_cumulative_cursor_and_terminal_token() {
+        let entries = (1..=70)
+            .map(|index| entry(index, (index % 28) + 1, true))
+            .collect();
+        let provider = mock_provider(entries);
+
+        let mut params = HashMap::new();
+        params.insert("verb".to_string(), "ListIdentifiers".to_string());
+        params.insert("metadataPrefix".to_string(), "oai_dc".to_string());
+
+        let first = futures::executor::block_on(handle_oai_request(&params, &provider))
+            .expect("first page");
+        assert!(first.contains("<resumptionToken cursor=\"0\""));
+        let token = extract_resumption_token(&first).expect("first page token");
+
+        let mut resume_params = HashMap::new();
+        resume_params.insert("verb".to_string(), "ListIdentifiers".to_string());
+        resume_params.insert("resumptionToken".to_string(), token);
+        let second = futures::executor::block_on(handle_oai_request(&resume_params, &provider))
+            .expect("second page");
+        assert!(second.contains("<resumptionToken/>"));
+        assert!(!second.contains("noRecordsMatch"));
+    }
+
+    #[test]
+    fn lookahead_prevents_spurious_next_token_with_date_filter() {
+        let mut entries = Vec::new();
+        for index in 1..=50 {
+            entries.push(entry(index, 1, true));
+        }
+        for index in 51..=80 {
+            entries.push(entry(index, 2, true));
+        }
+
+        let provider = mock_provider(entries);
+        let mut params = HashMap::new();
+        params.insert("verb".to_string(), "ListIdentifiers".to_string());
+        params.insert("metadataPrefix".to_string(), "oai_dc".to_string());
+        params.insert("from".to_string(), "2024-01-01".to_string());
+        params.insert("until".to_string(), "2024-01-01".to_string());
+
+        let response =
+            futures::executor::block_on(handle_oai_request(&params, &provider)).expect("response");
+        assert!(!response.contains("<resumptionToken cursor=\""));
+        assert!(!response.contains("<resumptionToken/>"));
+    }
+
+    #[test]
+    fn continuation_end_returns_terminal_page_not_no_records_match() {
+        let entries = (1..=5)
+            .map(|index| entry(index, 1, true))
+            .collect::<Vec<_>>();
+        let provider = mock_provider(entries);
+        let token = encode_resumption_token(ResumptionToken {
+            offset: 5,
+            metadata_prefix: MetadataPrefix::OaiDc,
+            set: None,
+            identifiers_only: true,
+            from: None,
+            until: None,
+            granularity: None,
+            scan_offset: Some(5),
+            returned_count: Some(5),
+        });
+
+        let mut params = HashMap::new();
+        params.insert("verb".to_string(), "ListIdentifiers".to_string());
+        params.insert("resumptionToken".to_string(), token);
+
+        let response = futures::executor::block_on(handle_oai_request(&params, &provider))
+            .expect("continuation response");
+        assert!(response.contains("<ListIdentifiers><resumptionToken/></ListIdentifiers>"));
+        assert!(!response.contains("noRecordsMatch"));
+    }
+
+    fn extract_resumption_token(xml: &str) -> Option<String> {
+        let token_start = xml.find("<resumptionToken")?;
+        let content_start = token_start + xml[token_start..].find('>')? + 1;
+        let content_end = content_start + xml[content_start..].find("</resumptionToken>")?;
+        let value = xml[content_start..content_end].trim();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        }
     }
 }
