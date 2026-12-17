@@ -5,8 +5,8 @@ mod app {
     use actix_web::{web, App, HttpServer};
     use async_trait::async_trait;
     use oai_pmh_rs::core::{
-        IdentifyData, InternalErrorClass, MetadataPrefix, OaiProvider, ProtocolError,
-        ProviderError, RecordHeader, SetRecord,
+        DatestampWindow, IdentifyData, InternalErrorClass, MetadataPrefix, OaiProvider,
+        ProtocolError, ProviderError, RecordHeader, SetRecord,
     };
     use oai_pmh_rs::transport::actix::{oai_get, oai_post, AppState};
 
@@ -116,6 +116,7 @@ mod app {
             &self,
             _metadata_prefix: MetadataPrefix,
             _set: Option<&str>,
+            _window: Option<&DatestampWindow>,
         ) -> Result<i64, ProviderError<Self::Error>> {
             Ok(self.entries.len() as i64)
         }
@@ -124,6 +125,7 @@ mod app {
             &self,
             _metadata_prefix: MetadataPrefix,
             set: Option<&str>,
+            _window: Option<&DatestampWindow>,
             offset: i64,
             limit: i64,
         ) -> Result<Vec<Self::ListEntry>, ProviderError<Self::Error>> {
@@ -146,6 +148,7 @@ mod app {
                 datestamp: entry.datestamp.clone(),
                 set_spec: entry.set_spec.clone(),
                 about_xml: vec![],
+                deleted: false,
             }
         }
 

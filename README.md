@@ -33,7 +33,7 @@ A reusable, spec-compliant OAI-PMH 2.0 implementation for Rust.
 - Default features: none
 - `actix`: enables Actix adapter (`transport::actix`) and gzip response support
 
-## Core Usage (0.2.x)
+## Core Usage (0.3.x)
 
 Implement `OaiProvider` and call `handle_oai_request`.
 
@@ -49,12 +49,12 @@ params.insert("verb".to_string(), "Identify".to_string());
 // let body_xml = handle_oai_request(&params, &provider).await?;
 ```
 
-Provider responsibilities in `0.2.x`:
+Provider responsibilities in `0.3.x`:
 
 - Record and set operations: `identify`, `list_metadata_formats`, `list_sets`, `get_record_header`, `get_record_metadata`
 - List source primitives (core builds pagination/tokens on top):
-  - `list_source_count(metadata_prefix, set)`
-  - `list_source_batch(metadata_prefix, set, offset, limit)`
+  - `list_source_count(metadata_prefix, set, window)`
+  - `list_source_batch(metadata_prefix, set, window, offset, limit)`
   - `list_entry_header(entry)`
   - `list_entry_disseminatable(entry, metadata_prefix)`
 - Internal error classification: `classify_internal_error`
@@ -70,7 +70,7 @@ Useful helpers:
 ```toml
 [dependencies]
 actix-web = "4"
-oai-pmh-rs = { version = "0.2", features = ["actix"] }
+oai-pmh-rs = { version = "0.3", features = ["actix"] }
 ```
 
 ```rust
@@ -100,6 +100,35 @@ Expected HTTP behavior with the Actix adapter:
 - Protocol errors (`badArgument`, `badVerb`, etc.): OAI XML error response with HTTP `200`
 - Transient internal failures: HTTP `503` with `Retry-After`
 - Gzip: enabled when `Accept-Encoding` includes `gzip`
+
+## Deleted Records
+
+A repository that keeps track of deletions returns the header of a deleted
+record with `RecordHeader::deleted` set, from `get_record_header` and
+`list_entry_header`, with the time of the deletion as its datestamp. The core
+renders `<header status="deleted">` with no `<metadata>` or `<about>`, and
+never asks for the record's metadata or whether it is disseminatable. Such a
+repository declares `transient` or `persistent` in
+`IdentifyData::deleted_record` (`DELETED_RECORD_TRANSIENT`,
+`DELETED_RECORD_PERSISTENT`), never `no`.
+
+## Selective Harvesting
+
+`list_source_count` and `list_source_batch` receive the request's datestamp
+range as `Option<&DatestampWindow>` (inclusive `from` and `until`, in UTC).
+Apply it in your data source, in both methods alike, so that a harvest of
+recent changes reads only the matching rows. A provider that ignores the
+range still answers correctly, because the core checks each header again, but
+it then reads its whole source for every such request.
+
+## Migration From 0.2.x
+
+- `RecordHeader` has a new field, `deleted`. Set it to `false`, or build
+  headers with `..RecordHeader::default()`.
+- `list_source_count` and `list_source_batch` take a new
+  `window: Option<&DatestampWindow>` argument after `set`. Ignoring it keeps
+  the 0.2 behaviour.
+- A header with an empty `set_spec` no longer renders an empty `<setSpec>`.
 
 ## Migration From 0.1.x
 

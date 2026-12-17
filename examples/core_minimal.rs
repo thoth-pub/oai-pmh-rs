@@ -4,8 +4,8 @@ use std::fmt;
 use async_trait::async_trait;
 use futures::executor::block_on;
 use oai_pmh_rs::core::{
-    handle_oai_request, IdentifyData, InternalErrorClass, MetadataPrefix, OaiProvider,
-    ProviderError, RecordHeader, SetRecord,
+    handle_oai_request, DatestampWindow, IdentifyData, InternalErrorClass, MetadataPrefix,
+    OaiProvider, ProviderError, RecordHeader, SetRecord,
 };
 
 #[derive(Debug)]
@@ -113,6 +113,7 @@ impl OaiProvider for ExampleProvider {
         &self,
         _metadata_prefix: MetadataPrefix,
         _set: Option<&str>,
+        _window: Option<&DatestampWindow>,
     ) -> Result<i64, ProviderError<Self::Error>> {
         Ok(self.entries.len() as i64)
     }
@@ -121,6 +122,7 @@ impl OaiProvider for ExampleProvider {
         &self,
         _metadata_prefix: MetadataPrefix,
         set: Option<&str>,
+        _window: Option<&DatestampWindow>,
         offset: i64,
         limit: i64,
     ) -> Result<Vec<Self::ListEntry>, ProviderError<Self::Error>> {
@@ -143,6 +145,7 @@ impl OaiProvider for ExampleProvider {
             datestamp: entry.datestamp.clone(),
             set_spec: entry.set_spec.clone(),
             about_xml: vec![],
+            deleted: false,
         }
     }
 
