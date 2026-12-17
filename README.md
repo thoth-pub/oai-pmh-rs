@@ -54,7 +54,8 @@ Provider responsibilities in `0.3.x`:
 - Record and set operations: `identify`, `list_metadata_formats`, `list_sets`, `get_record_header`, `get_record_metadata`
 - List source primitives (core builds pagination/tokens on top):
   - `list_source_count(metadata_prefix, set, window)`
-  - `list_source_batch(metadata_prefix, set, window, offset, limit)`
+  - `list_source_batch(metadata_prefix, set, window, after, limit)`
+  - `list_entry_cursor(entry)`
   - `list_entry_header(entry)`
   - `list_entry_disseminatable(entry, metadata_prefix)`
 - Internal error classification: `classify_internal_error`
@@ -112,6 +113,26 @@ repository declares `transient` or `persistent` in
 `IdentifyData::deleted_record` (`DELETED_RECORD_TRANSIENT`,
 `DELETED_RECORD_PERSISTENT`), never `no`.
 
+## Paging By Cursor
+
+Lists are paged by position, not by row number. `list_entry_cursor` names the
+place of an entry in the source's own fixed, total order (for example
+`"<datestamp>|<identifier>"` for an order by datestamp and then identifier),
+and `list_source_batch` returns the entries that come after the cursor it is
+given in `after` (`None` for the start). The resumption token carries the
+cursor of the last entry read.
+
+A record that does not change therefore keeps its place whatever happens to
+the others between two pages, and a harvest never skips it. With row numbers,
+one earlier record leaving the range moved every later record up and dropped
+one of them silently. A record that changes during a harvest may be delivered
+again at its new place, which is what OAI-PMH expects.
+
+`after` returns from a resumption token, so treat it as untrusted input and
+answer one you cannot read with a `badResumptionToken` protocol error. A batch
+shorter than `limit` ends the list. `list_source_count` is now used only for
+`completeListSize`, and only when `include_complete_list_size` allows it.
+
 ## Selective Harvesting
 
 `list_source_count` and `list_source_batch` receive the request's datestamp
@@ -126,8 +147,14 @@ it then reads its whole source for every such request.
 - `RecordHeader` has a new field, `deleted`. Set it to `false`, or build
   headers with `..RecordHeader::default()`.
 - `list_source_count` and `list_source_batch` take a new
-  `window: Option<&DatestampWindow>` argument after `set`. Ignoring it keeps
-  the 0.2 behaviour.
+  `window: Option<&DatestampWindow>` argument after `set`. A provider may
+  ignore it.
+- `list_source_batch` takes `after: Option<&str>` in place of `offset`, and
+  the new `list_entry_cursor` gives each entry's cursor (see "Paging By
+  Cursor"). `list_source_count` no longer drives paging.
+- `ResumptionToken` has `after` and a plain `returned_count`; `offset` and
+  `scan_offset` are gone. Tokens issued by 0.2.x are refused with
+  `badResumptionToken`, so a harvest in progress during the upgrade restarts.
 - A header with an empty `set_spec` no longer renders an empty `<setSpec>`.
 - `from` and `until` with a time of day (`YYYY-MM-DDThh:mm:ssZ`) are now
   accepted. Before 0.3.0 every such request was refused with `badArgument`.

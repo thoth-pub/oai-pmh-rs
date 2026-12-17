@@ -126,20 +126,25 @@ mod app {
             _metadata_prefix: MetadataPrefix,
             set: Option<&str>,
             _window: Option<&DatestampWindow>,
-            offset: i64,
+            after: Option<&str>,
             limit: i64,
         ) -> Result<Vec<Self::ListEntry>, ProviderError<Self::Error>> {
-            let filtered: Vec<_> = self
+            // The source's order is by identifier, and an entry's cursor is its
+            // identifier: "after" then means "identifiers greater than this one".
+            let mut source: Vec<_> = self
                 .entries
                 .iter()
                 .filter(|entry| set.map_or(true, |set| entry.set_spec == set))
+                .filter(|entry| after.map_or(true, |after| entry.identifier.as_str() > after))
                 .cloned()
                 .collect();
-            Ok(filtered
-                .into_iter()
-                .skip(offset.max(0) as usize)
-                .take(limit.max(0) as usize)
-                .collect())
+            source.sort_by(|left, right| left.identifier.cmp(&right.identifier));
+            source.truncate(limit.max(0) as usize);
+            Ok(source)
+        }
+
+        fn list_entry_cursor(&self, entry: &Self::ListEntry) -> String {
+            entry.identifier.clone()
         }
 
         fn list_entry_header(&self, entry: &Self::ListEntry) -> RecordHeader {

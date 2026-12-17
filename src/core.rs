@@ -173,10 +173,17 @@ pub enum DatestampGranularity {
 }
 
 /// Resumption token payload used for list continuation.
+///
+/// A token names the last source entry the previous page read, through the
+/// provider's own cursor for it ([`OaiProvider::list_entry_cursor`]), and
+/// never a row number: a harvest then misses no record when the source
+/// changes between two pages. Tokens issued before 0.3.0 counted rows; they
+/// do not decode, and are answered with `badResumptionToken`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResumptionToken {
-    /// Current raw source offset.
-    pub offset: i64,
+    /// Cursor of the last source entry read, `None` before the first page.
+    pub after: Option<String>,
     /// Requested metadata prefix.
     pub metadata_prefix: MetadataPrefix,
     /// Optional requested set.
@@ -189,10 +196,8 @@ pub struct ResumptionToken {
     pub until: Option<String>,
     /// Filter granularity when date filters are present.
     pub granularity: Option<DatestampGranularity>,
-    /// Raw scan cursor for deterministic filtered scans.
-    pub scan_offset: Option<i64>,
     /// Cumulative number of records returned so far.
-    pub returned_count: Option<i64>,
+    pub returned_count: i64,
 }
 
 const LIST_PAGE_LIMIT: i64 = 50;
@@ -321,17 +326,12 @@ pub trait OaiProvider: Clone + Send + Sync + 'static {
         metadata_prefix: MetadataPrefix,
     ) -> Result<String, ProviderError<Self::Error>>;
 
-    /// Returns source item count for list verbs.
+    /// Returns the number of source items for `completeListSize`.
     ///
-    /// `set` is the raw set spec from request/token.
-    ///
-    /// `window` is the request's datestamp range, `None` when it gave neither
-    /// `from` nor `until`. A provider should narrow its source to it (for
-    /// example in its database query), so that a selective harvest does not
-    /// read the whole repository. It may also ignore it: the core checks
-    /// every header against the range again. Whichever it does, it must do
-    /// the same in [`Self::list_source_batch`], because offsets and the count
-    /// refer to one and the same sequence.
+    /// Called only when [`Self::include_complete_list_size`] allows the
+    /// attribute; paging never depends on it. `set` is the raw set spec from
+    /// request/token, and `window` the request's datestamp range, `None` when
+    /// it gave neither `from` nor `until`.
     async fn list_source_count(
         &self,
         metadata_prefix: MetadataPrefix,
@@ -339,17 +339,37 @@ pub trait OaiProvider: Clone + Send + Sync + 'static {
         window: Option<&DatestampWindow>,
     ) -> Result<i64, ProviderError<Self::Error>>;
 
-    /// Returns source items in deterministic order for `offset..offset+limit`
-    /// of the sequence [`Self::list_source_count`] counts for the same `set`
-    /// and `window`.
+    /// Returns up to `limit` source items that come after `after`, in the
+    /// source's own fixed order.
+    ///
+    /// `after` is the value [`Self::list_entry_cursor`] gave for the last
+    /// entry of the previous batch, or `None` for the start. It comes back
+    /// from a resumption token, so it is caller-controlled input: answer one
+    /// that cannot be read with a `badResumptionToken` protocol error. The
+    /// order must be total and must not depend on `after` (for example
+    /// "datestamp, then identifier"), so that an entry which does not change
+    /// keeps its place whatever happens to the others.
+    ///
+    /// A batch shorter than `limit` tells the core that the source is
+    /// exhausted.
+    ///
+    /// `window` is the request's datestamp range, `None` when it gave neither
+    /// `from` nor `until`. A provider should narrow its source to it (for
+    /// example in its database query), so that a selective harvest does not
+    /// read the whole repository. It may also ignore it: the core checks
+    /// every header against the range again.
     async fn list_source_batch(
         &self,
         metadata_prefix: MetadataPrefix,
         set: Option<&str>,
         window: Option<&DatestampWindow>,
-        offset: i64,
+        after: Option<&str>,
         limit: i64,
     ) -> Result<Vec<Self::ListEntry>, ProviderError<Self::Error>>;
+
+    /// The position of one source entry in the source's order, as
+    /// [`Self::list_source_batch`] reads it back in `after`.
+    fn list_entry_cursor(&self, entry: &Self::ListEntry) -> String;
 
     /// Maps one source entry to an OAI record header.
     fn list_entry_header(&self, entry: &Self::ListEntry) -> RecordHeader;
@@ -431,8 +451,8 @@ pub fn encode_resumption_token(token: ResumptionToken) -> String {
 
 /// Decodes a resumption token payload.
 ///
-/// Decoding is backward-compatible for previously issued tokens where optional fields
-/// are absent.
+/// A token of another shape, including one issued before 0.3.0, is a
+/// `badResumptionToken`.
 pub fn decode_resumption_token(value: &str) -> Result<ResumptionToken, ProtocolError> {
     let bytes = URL_SAFE_NO_PAD.decode(value).map_err(|_| ProtocolError {
         code: "badResumptionToken",
@@ -548,32 +568,26 @@ async fn list_records<P: OaiProvider>(
 ) -> Result<RecordPage, HandlerError<P::Error>> {
     let set = token.set.as_deref();
     let bounds = build_datestamp_bounds(token)?;
-    let total = provider
-        .list_source_count(token.metadata_prefix, set, bounds.as_ref())
-        .await?;
     let date_filter_active = bounds.is_some();
     let mut records = Vec::new();
-    let mut raw_offset = token.scan_offset.unwrap_or(token.offset);
-    let returned_count = token.returned_count.unwrap_or(token.offset);
+    let mut after = token.after.clone();
+    let mut exhausted = false;
 
-    while raw_offset < total && records.len() < LIST_PAGE_LIMIT as usize {
+    while !exhausted && records.len() < LIST_PAGE_LIMIT as usize {
         let batch = provider
             .list_source_batch(
                 token.metadata_prefix,
                 set,
                 bounds.as_ref(),
-                raw_offset,
+                after.as_deref(),
                 LIST_PAGE_LIMIT,
             )
             .await?;
-        if batch.is_empty() {
-            break;
-        }
-
-        let batch_len = batch.len() as i64;
-        let mut consumed = 0i64;
+        let batch_len = batch.len();
+        let mut consumed = 0usize;
         for entry in batch {
             consumed += 1;
+            after = Some(provider.list_entry_cursor(&entry));
             let header = provider.list_entry_header(&entry);
             if !matches_datestamp_filter(&header.datestamp, bounds.as_ref()) {
                 continue;
@@ -590,70 +604,71 @@ async fn list_records<P: OaiProvider>(
                 break;
             }
         }
-        raw_offset += consumed;
-
-        if consumed < batch_len {
-            break;
-        }
+        // A short batch that was read to its end is the end of the source.
+        exhausted = batch_len < LIST_PAGE_LIMIT as usize && consumed == batch_len;
     }
 
-    let has_next_page = if raw_offset < total && !records.is_empty() {
-        has_more_matching_records(provider, token, raw_offset, total, bounds.as_ref()).await?
-    } else {
-        false
-    };
+    let has_next_page = !exhausted
+        && !records.is_empty()
+        && has_more_matching_records(provider, token, after.clone(), bounds.as_ref()).await?;
 
     let next_token = has_next_page.then(|| {
         encode_resumption_token(ResumptionToken {
-            offset: raw_offset,
+            after: after.clone(),
             metadata_prefix: token.metadata_prefix,
             set: token.set.clone(),
             identifiers_only: token.identifiers_only,
             from: token.from.clone(),
             until: token.until.clone(),
             granularity: token.granularity,
-            scan_offset: Some(raw_offset),
-            returned_count: Some(returned_count + records.len() as i64),
+            returned_count: token.returned_count + records.len() as i64,
         })
     });
+
+    let complete_list_size =
+        if provider.include_complete_list_size(token.metadata_prefix, date_filter_active) {
+            Some(
+                provider
+                    .list_source_count(token.metadata_prefix, set, bounds.as_ref())
+                    .await?,
+            )
+        } else {
+            None
+        };
 
     let terminal_resumption_token = resumed && next_token.is_none();
     Ok(RecordPage {
         records,
-        cursor: returned_count,
-        complete_list_size: provider
-            .include_complete_list_size(token.metadata_prefix, date_filter_active)
-            .then_some(total),
+        cursor: token.returned_count,
+        complete_list_size,
         next_token,
         terminal_resumption_token,
     })
 }
 
+/// Whether any record that the request selects comes after `after`.
 async fn has_more_matching_records<P: OaiProvider>(
     provider: &P,
     token: &ResumptionToken,
-    mut raw_offset: i64,
-    total: i64,
+    mut after: Option<String>,
     bounds: Option<&DatestampWindow>,
 ) -> Result<bool, HandlerError<P::Error>> {
     let set = token.set.as_deref();
 
-    while raw_offset < total {
+    loop {
         let batch = provider
             .list_source_batch(
                 token.metadata_prefix,
                 set,
                 bounds,
-                raw_offset,
+                after.as_deref(),
                 LIST_PAGE_LIMIT,
             )
             .await?;
-        if batch.is_empty() {
-            break;
-        }
-        raw_offset += batch.len() as i64;
+        let batch_len = batch.len();
 
         for entry in batch {
+            after = Some(provider.list_entry_cursor(&entry));
             let header = provider.list_entry_header(&entry);
             if !matches_datestamp_filter(&header.datestamp, bounds) {
                 continue;
@@ -666,9 +681,10 @@ async fn has_more_matching_records<P: OaiProvider>(
                 return Ok(true);
             }
         }
+        if batch_len < LIST_PAGE_LIMIT as usize {
+            return Ok(false);
+        }
     }
-
-    Ok(false)
 }
 
 fn build_datestamp_bounds(
@@ -976,11 +992,11 @@ fn parse_list_token(
         token.from = from;
         token.until = until;
         token.granularity = granularity;
-        if token.scan_offset.is_none() {
-            token.scan_offset = Some(token.offset);
-        }
-        if token.returned_count.is_none() {
-            token.returned_count = Some(token.offset);
+        if token.returned_count < 0 {
+            return Err(ProtocolError {
+                code: "badResumptionToken",
+                message: "Invalid resumptionToken".to_string(),
+            });
         }
         return Ok(ParsedListRequest {
             token,
@@ -999,15 +1015,14 @@ fn parse_list_token(
     )?;
     Ok(ParsedListRequest {
         token: ResumptionToken {
-            offset: 0,
+            after: None,
             metadata_prefix: parse_metadata_prefix(metadata_prefix)?,
             set: params.get("set").cloned(),
             identifiers_only,
             from,
             until,
             granularity,
-            scan_offset: Some(0),
-            returned_count: Some(0),
+            returned_count: 0,
         },
         resumed: false,
     })
@@ -1251,6 +1266,8 @@ mod tests {
 
     #[derive(Debug, Clone)]
     struct MockEntry {
+        /// Place in the source's order; also the entry's cursor.
+        rank: usize,
         identifier: String,
         datestamp: String,
         set_spec: String,
@@ -1261,7 +1278,7 @@ mod tests {
 
     #[derive(Clone)]
     struct MockProvider {
-        entries: Vec<MockEntry>,
+        entries: std::sync::Arc<std::sync::Mutex<Vec<MockEntry>>>,
         include_complete: bool,
         /// Whether the provider narrows its source to the window itself.
         applies_window: bool,
@@ -1271,12 +1288,17 @@ mod tests {
     impl MockProvider {
         fn source(&self, set: Option<&str>, window: Option<&DatestampWindow>) -> Vec<MockEntry> {
             let window = window.filter(|_| self.applies_window);
-            self.entries
+            let mut source: Vec<MockEntry> = self
+                .entries
+                .lock()
+                .expect("entries")
                 .iter()
                 .filter(|entry| set.is_none_or(|set| set == entry.set_spec))
                 .filter(|entry| matches_datestamp_filter(&entry.datestamp, window))
                 .cloned()
-                .collect()
+                .collect();
+            source.sort_by_key(|entry| entry.rank);
+            source
         }
     }
 
@@ -1322,8 +1344,8 @@ mod tests {
             identifier: &str,
             _metadata_prefix: MetadataPrefix,
         ) -> Result<RecordHeader, ProviderError<Self::Error>> {
-            let entry = self
-                .entries
+            let entries = self.entries.lock().expect("entries");
+            let entry = entries
                 .iter()
                 .find(|entry| entry.identifier == identifier)
                 .expect("record exists");
@@ -1335,8 +1357,8 @@ mod tests {
             identifier: &str,
             _metadata_prefix: MetadataPrefix,
         ) -> Result<String, ProviderError<Self::Error>> {
-            let entry = self
-                .entries
+            let entries = self.entries.lock().expect("entries");
+            let entry = entries
                 .iter()
                 .find(|entry| entry.identifier == identifier)
                 .expect("record exists");
@@ -1358,17 +1380,32 @@ mod tests {
             _metadata_prefix: MetadataPrefix,
             set: Option<&str>,
             window: Option<&DatestampWindow>,
-            offset: i64,
+            after: Option<&str>,
             limit: i64,
         ) -> Result<Vec<Self::ListEntry>, ProviderError<Self::Error>> {
             self.batches
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // The mock's order is by `rank`, and an entry's cursor is its
+            // rank: a position that stays put when other entries move.
+            let after = match after {
+                None => None,
+                Some(after) => Some(after.parse::<usize>().map_err(|_| {
+                    ProviderError::Protocol(ProtocolError {
+                        code: "badResumptionToken",
+                        message: "Invalid resumptionToken".to_string(),
+                    })
+                })?),
+            };
             Ok(self
                 .source(set, window)
                 .into_iter()
-                .skip(offset.max(0) as usize)
+                .filter(|entry| after.is_none_or(|after| entry.rank > after))
                 .take(limit.max(0) as usize)
                 .collect())
+        }
+
+        fn list_entry_cursor(&self, entry: &Self::ListEntry) -> String {
+            entry.rank.to_string()
         }
 
         fn list_entry_header(&self, entry: &Self::ListEntry) -> RecordHeader {
@@ -1405,7 +1442,7 @@ mod tests {
 
     fn mock_provider(entries: Vec<MockEntry>) -> MockProvider {
         MockProvider {
-            entries,
+            entries: std::sync::Arc::new(std::sync::Mutex::new(entries)),
             include_complete: true,
             applies_window: false,
             batches: Default::default(),
@@ -1414,6 +1451,7 @@ mod tests {
 
     fn entry(id: usize, day: usize, disseminatable: bool) -> MockEntry {
         MockEntry {
+            rank: id,
             identifier: format!("oai:example.org:{id}"),
             datestamp: format!("2024-01-{day:02}T10:00:00Z"),
             set_spec: "default-set".to_string(),
@@ -1639,7 +1677,7 @@ mod tests {
         assert_eq!(harvest(&applying), expected);
         assert_eq!(batches(&applying), 3);
 
-        // Nothing in range: no batch is read at all.
+        // Nothing in range: one empty batch says so.
         let nothing = MockProvider {
             applies_window: true,
             ..mock_provider(vec![entry(1, 1, true)])
@@ -1657,21 +1695,117 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(batches(&nothing), 0);
+        assert_eq!(batches(&nothing), 1);
+    }
+
+    #[test]
+    fn a_harvest_skips_nothing_when_a_delivered_record_changes_between_pages() {
+        let identifiers = |page: &str| -> Vec<usize> {
+            page.split("<identifier>oai:example.org:")
+                .skip(1)
+                .map(|rest| rest.split('<').next().unwrap().parse().unwrap())
+                .collect()
+        };
+        // Harvest every page; after the first, record 10 (already delivered)
+        // changes: it moves to the end of the source and to day 9.
+        let harvest = |provider: &MockProvider, query: &[(&str, &str)]| {
+            let mut seen = Vec::new();
+            let mut page = request(provider, query);
+            let mut first = true;
+            loop {
+                seen.extend(identifiers(&page));
+                if first {
+                    first = false;
+                    let mut entries = provider.entries.lock().expect("entries");
+                    let changed = entries
+                        .iter_mut()
+                        .find(|entry| entry.rank == 10)
+                        .expect("entry 10");
+                    changed.rank = 1000;
+                    changed.datestamp = "2024-01-09T10:00:00Z".to_string();
+                }
+                let Some(token) = extract_resumption_token(&page) else {
+                    break;
+                };
+                page = request(
+                    provider,
+                    &[("verb", "ListIdentifiers"), ("resumptionToken", &token)],
+                );
+            }
+            seen
+        };
+        let entries = || (1..=120).map(|index| entry(index, 1, true)).collect();
+
+        // No date range: every record once, and the changed one again at its
+        // new place. Counting rows would have skipped record 51.
+        let provider = mock_provider(entries());
+        let mut expected: Vec<usize> = (1..=120).collect();
+        expected.push(10);
+        assert_eq!(
+            harvest(
+                &provider,
+                &[("verb", "ListIdentifiers"), ("metadataPrefix", "oai_dc")]
+            ),
+            expected
+        );
+
+        // With `until`, the changed record leaves the range, whether the
+        // provider applies the window or the core does: nothing else moves.
+        for applies_window in [true, false] {
+            let provider = MockProvider {
+                applies_window,
+                ..mock_provider(entries())
+            };
+            assert_eq!(
+                harvest(
+                    &provider,
+                    &[
+                        ("verb", "ListIdentifiers"),
+                        ("metadataPrefix", "oai_dc"),
+                        ("until", "2024-01-01"),
+                    ]
+                ),
+                (1..=120).collect::<Vec<usize>>(),
+                "applies_window: {applies_window}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cursor_the_provider_cannot_read_is_a_bad_resumption_token() {
+        let provider = mock_provider((1..=60).map(|index| entry(index, 1, true)).collect());
+        let token = encode_resumption_token(ResumptionToken {
+            after: Some("not-a-rank".to_string()),
+            metadata_prefix: MetadataPrefix::OaiDc,
+            set: None,
+            identifiers_only: true,
+            from: None,
+            until: None,
+            granularity: None,
+            returned_count: 50,
+        });
+        let params = [("verb", "ListIdentifiers"), ("resumptionToken", &token)]
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<HashMap<_, _>>();
+        let error = futures::executor::block_on(handle_oai_request(&params, &provider))
+            .expect_err("refused");
+        assert!(
+            matches!(&error, HandlerError::Protocol(error) if error.code == "badResumptionToken")
+        );
     }
 
     #[test]
     fn a_day_window_covers_the_whole_of_both_days() {
         let token = ResumptionToken {
-            offset: 0,
+            after: None,
             metadata_prefix: MetadataPrefix::OaiDc,
             set: None,
             identifiers_only: true,
             from: Some("2024-01-01".to_string()),
             until: Some("2024-01-02".to_string()),
             granularity: Some(DatestampGranularity::Day),
-            scan_offset: None,
-            returned_count: None,
+            returned_count: 0,
         };
         let window = build_datestamp_bounds(&token)
             .expect("bounds")
@@ -1717,28 +1851,31 @@ mod tests {
     }
 
     #[test]
-    fn resumption_token_round_trip_and_legacy_decode() {
+    fn resumption_token_round_trip_and_legacy_tokens_are_refused() {
         let token = ResumptionToken {
-            offset: 100,
+            after: Some("2024-06-01T10:00:00Z|abc".to_string()),
             metadata_prefix: MetadataPrefix::OaiDc,
             set: Some("test-set".to_string()),
             identifiers_only: true,
             from: Some("2024-01-01".to_string()),
             until: Some("2024-12-31".to_string()),
             granularity: Some(DatestampGranularity::Day),
-            scan_offset: Some(120),
-            returned_count: Some(50),
+            returned_count: 50,
         };
         let encoded = encode_resumption_token(token.clone());
         let decoded = decode_resumption_token(&encoded).expect("decode token");
         assert_eq!(decoded, token);
 
-        let legacy_json = r#"{"offset":7,"metadata_prefix":"OaiDc","set":null,"identifiers_only":true,"from":null,"until":null,"granularity":null,"scan_offset":7}"#;
-        let legacy_encoded = URL_SAFE_NO_PAD.encode(legacy_json.as_bytes());
-        let legacy = decode_resumption_token(&legacy_encoded).expect("legacy token decodes");
-        assert_eq!(legacy.offset, 7);
-        assert_eq!(legacy.scan_offset, Some(7));
-        assert_eq!(legacy.returned_count, None);
+        // A token that counted rows (0.2.x) must not restart or misplace a
+        // harvest: it is refused.
+        for legacy_json in [
+            r#"{"offset":7,"metadata_prefix":"OaiDc","set":null,"identifiers_only":true,"from":null,"until":null,"granularity":null,"scan_offset":7}"#,
+            r#"{"offset":50,"metadata_prefix":"OaiDc","set":null,"identifiers_only":true,"from":null,"until":null,"granularity":null,"scan_offset":50,"returned_count":50}"#,
+        ] {
+            let legacy_encoded = URL_SAFE_NO_PAD.encode(legacy_json.as_bytes());
+            let error = decode_resumption_token(&legacy_encoded).expect_err("refused");
+            assert_eq!(error.code, "badResumptionToken");
+        }
     }
 
     #[test]
@@ -1796,15 +1933,14 @@ mod tests {
             .collect::<Vec<_>>();
         let provider = mock_provider(entries);
         let token = encode_resumption_token(ResumptionToken {
-            offset: 5,
+            after: Some("5".to_string()),
             metadata_prefix: MetadataPrefix::OaiDc,
             set: None,
             identifiers_only: true,
             from: None,
             until: None,
             granularity: None,
-            scan_offset: Some(5),
-            returned_count: Some(5),
+            returned_count: 5,
         });
 
         let mut params = HashMap::new();
