@@ -129,6 +129,8 @@ it then reads its whole source for every such request.
   `window: Option<&DatestampWindow>` argument after `set`. Ignoring it keeps
   the 0.2 behaviour.
 - A header with an empty `set_spec` no longer renders an empty `<setSpec>`.
+- `from` and `until` with a time of day (`YYYY-MM-DDThh:mm:ssZ`) are now
+  accepted. Before 0.3.0 every such request was refused with `badArgument`.
 
 ## Migration From 0.1.x
 

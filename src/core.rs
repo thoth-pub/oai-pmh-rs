@@ -40,7 +40,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use quick_xml::escape::escape;
 use serde::{Deserialize, Serialize};
 
@@ -720,13 +720,19 @@ fn parse_datestamp_boundary(
                     message: "Invalid resumptionToken".to_string(),
                 })
         }
-        DatestampGranularity::Second => DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%SZ")
-            .map(|datetime| datetime.with_timezone(&Utc))
-            .map_err(|_| ProtocolError {
-                code: "badResumptionToken",
-                message: "Invalid resumptionToken".to_string(),
-            }),
+        DatestampGranularity::Second => parse_second_datestamp(value).map_err(|_| ProtocolError {
+            code: "badResumptionToken",
+            message: "Invalid resumptionToken".to_string(),
+        }),
     }
+}
+
+/// Parses a second-granularity datestamp, `YYYY-MM-DDThh:mm:ssZ`.
+///
+/// The literal `Z` carries no offset for chrono to read, so the value is
+/// parsed as a naive time and taken as UTC, which is what `Z` states.
+fn parse_second_datestamp(value: &str) -> chrono::ParseResult<DateTime<Utc>> {
+    NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%SZ").map(|datetime| datetime.and_utc())
 }
 
 fn parse_record_datestamp(value: &str) -> Option<DateTime<Utc>> {
@@ -1060,9 +1066,9 @@ fn parse_datestamp_filter(
         let ordered = match granularity {
             DatestampGranularity::Day => from_value <= until_value,
             DatestampGranularity::Second => {
-                let from = DateTime::parse_from_str(from_value, "%Y-%m-%dT%H:%M:%SZ")
+                let from = parse_second_datestamp(from_value)
                     .map_err(|_| parse_error("Invalid from datestamp"))?;
-                let until = DateTime::parse_from_str(until_value, "%Y-%m-%dT%H:%M:%SZ")
+                let until = parse_second_datestamp(until_value)
                     .map_err(|_| parse_error("Invalid until datestamp"))?;
                 from <= until
             }
@@ -1091,14 +1097,11 @@ fn parse_datestamp_value(
             })
             .map_err(|_| "Invalid day datestamp".to_string()),
         Some(DatestampGranularity::Second) => {
-            let datetime = DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%SZ")
+            let datetime = parse_second_datestamp(value)
                 .map_err(|_| "Invalid second datestamp".to_string())?;
             Ok((
                 DatestampGranularity::Second,
-                datetime
-                    .with_timezone(&Utc)
-                    .format("%Y-%m-%dT%H:%M:%SZ")
-                    .to_string(),
+                datetime.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             ))
         }
         None => {
@@ -1108,14 +1111,11 @@ fn parse_datestamp_value(
                     date.format("%Y-%m-%d").to_string(),
                 ));
             }
-            let datetime = DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%SZ")
-                .map_err(|_| "Invalid datestamp".to_string())?;
+            let datetime =
+                parse_second_datestamp(value).map_err(|_| "Invalid datestamp".to_string())?;
             Ok((
                 DatestampGranularity::Second,
-                datetime
-                    .with_timezone(&Utc)
-                    .format("%Y-%m-%dT%H:%M:%SZ")
-                    .to_string(),
+                datetime.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             ))
         }
     }
@@ -1533,6 +1533,58 @@ mod tests {
         );
         assert!(second.contains("status=\"deleted\""));
         assert!(second.contains("<resumptionToken/>"));
+    }
+
+    #[test]
+    fn a_window_with_a_time_of_day_is_accepted() {
+        // The repository's own granularity, `YYYY-MM-DDThh:mm:ssZ`.
+        let provider = mock_provider(vec![
+            entry(1, 1, true),
+            entry(2, 2, true),
+            entry(3, 3, true),
+        ]);
+        let list = |arguments: &[(&str, &str)]| {
+            let mut query = vec![("verb", "ListIdentifiers"), ("metadataPrefix", "oai_dc")];
+            query.extend_from_slice(arguments);
+            request(&provider, &query)
+        };
+        let listed = |body: &str| {
+            [1, 2, 3].map(|index| body.contains(&format!("<identifier>oai:example.org:{index}<")))
+        };
+
+        // Entries are stamped at 10:00:00Z on their day; both bounds are
+        // inclusive to the second.
+        let exact = list(&[
+            ("from", "2024-01-02T10:00:00Z"),
+            ("until", "2024-01-02T10:00:00Z"),
+        ]);
+        assert_eq!(listed(&exact), [false, true, false], "{exact}");
+        let after = list(&[("from", "2024-01-02T10:00:01Z")]);
+        assert_eq!(listed(&after), [false, false, true], "{after}");
+        let before = list(&[("until", "2024-01-02T09:59:59Z")]);
+        assert_eq!(listed(&before), [true, false, false], "{before}");
+
+        // Anything but UTC seconds is still refused.
+        for invalid in [
+            "2024-01-02T10:00:00",
+            "2024-01-02T10:00:00+01:00",
+            "2024-01-02T10:00Z",
+        ] {
+            let params = [
+                ("verb", "ListIdentifiers"),
+                ("metadataPrefix", "oai_dc"),
+                ("from", invalid),
+            ]
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect::<HashMap<_, _>>();
+            let error = futures::executor::block_on(handle_oai_request(&params, &provider))
+                .expect_err("refused");
+            assert!(
+                matches!(&error, HandlerError::Protocol(error) if error.code == "badArgument"),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
