@@ -584,6 +584,7 @@ async fn list_records<P: OaiProvider>(
             )
             .await?;
         let batch_len = batch.len();
+        let batch_start = after.clone();
         let mut consumed = 0usize;
         for entry in batch {
             consumed += 1;
@@ -605,7 +606,10 @@ async fn list_records<P: OaiProvider>(
             }
         }
         // A short batch that was read to its end is the end of the source.
-        exhausted = batch_len < LIST_PAGE_LIMIT as usize && consumed == batch_len;
+        // So is a batch that moved the cursor nowhere: a provider that
+        // ignores `after` must not keep the request reading for ever.
+        exhausted =
+            (batch_len < LIST_PAGE_LIMIT as usize && consumed == batch_len) || after == batch_start;
     }
 
     let has_next_page = !exhausted
@@ -621,7 +625,7 @@ async fn list_records<P: OaiProvider>(
             from: token.from.clone(),
             until: token.until.clone(),
             granularity: token.granularity,
-            returned_count: token.returned_count + records.len() as i64,
+            returned_count: token.returned_count.saturating_add(records.len() as i64),
         })
     });
 
@@ -666,6 +670,7 @@ async fn has_more_matching_records<P: OaiProvider>(
             )
             .await?;
         let batch_len = batch.len();
+        let batch_start = after.clone();
 
         for entry in batch {
             after = Some(provider.list_entry_cursor(&entry));
@@ -681,7 +686,7 @@ async fn has_more_matching_records<P: OaiProvider>(
                 return Ok(true);
             }
         }
-        if batch_len < LIST_PAGE_LIMIT as usize {
+        if batch_len < LIST_PAGE_LIMIT as usize || after == batch_start {
             return Ok(false);
         }
     }
@@ -1769,6 +1774,31 @@ mod tests {
                 "applies_window: {applies_window}"
             );
         }
+    }
+
+    #[test]
+    fn a_forged_record_count_does_not_overflow() {
+        let provider = mock_provider((1..=120).map(|index| entry(index, 1, true)).collect());
+        let token = encode_resumption_token(ResumptionToken {
+            after: Some("10".to_string()),
+            metadata_prefix: MetadataPrefix::OaiDc,
+            set: None,
+            identifiers_only: true,
+            from: None,
+            until: None,
+            granularity: None,
+            returned_count: i64::MAX,
+        });
+        let page = request(
+            &provider,
+            &[("verb", "ListIdentifiers"), ("resumptionToken", &token)],
+        );
+        assert!(page.contains("<identifier>oai:example.org:11<"));
+        let next = extract_resumption_token(&page).expect("token");
+        assert_eq!(
+            decode_resumption_token(&next).unwrap().returned_count,
+            i64::MAX
+        );
     }
 
     #[test]
