@@ -16,7 +16,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Cargo artifacts
@@ -41,14 +41,24 @@ jobs:
       id-token: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+      # crates.io trusted publishing: exchange this job's GitHub OIDC token
+      # for a short-lived crates.io token. It needs the crate's trusted
+      # publisher (this repository and publish.yml) set on crates.io.
+      - name: Authenticate with crates.io
+        id: auth
+        continue-on-error: true
+        uses: rust-lang/crates-io-auth-action@v1
       - name: Publish with trusted publisher
         id: publish_trusted_step
+        if: ${{ steps.auth.outcome == 'success' }}
         continue-on-error: true
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked
 
   publish_token_fallback:
@@ -64,7 +74,7 @@ jobs:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_TOKEN }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Cargo artifacts
