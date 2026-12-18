@@ -4,8 +4,8 @@ use std::fmt;
 use async_trait::async_trait;
 use futures::executor::block_on;
 use oai_pmh_rs::core::{
-    handle_oai_request, IdentifyData, InternalErrorClass, MetadataPrefix, OaiProvider,
-    ProviderError, RecordHeader, SetRecord,
+    handle_oai_request, DatestampWindow, IdentifyData, InternalErrorClass, MetadataPrefix,
+    OaiProvider, ProviderError, RecordHeader, SetRecord,
 };
 
 #[derive(Debug)]
@@ -113,6 +113,7 @@ impl OaiProvider for ExampleProvider {
         &self,
         _metadata_prefix: MetadataPrefix,
         _set: Option<&str>,
+        _window: Option<&DatestampWindow>,
     ) -> Result<i64, ProviderError<Self::Error>> {
         Ok(self.entries.len() as i64)
     }
@@ -121,20 +122,26 @@ impl OaiProvider for ExampleProvider {
         &self,
         _metadata_prefix: MetadataPrefix,
         set: Option<&str>,
-        offset: i64,
+        _window: Option<&DatestampWindow>,
+        after: Option<&str>,
         limit: i64,
     ) -> Result<Vec<Self::ListEntry>, ProviderError<Self::Error>> {
-        let filtered: Vec<_> = self
+        // The source's order is by identifier, and an entry's cursor is its
+        // identifier: "after" then means "identifiers greater than this one".
+        let mut source: Vec<_> = self
             .entries
             .iter()
             .filter(|entry| set.map_or(true, |set| entry.set_spec == set))
+            .filter(|entry| after.map_or(true, |after| entry.identifier.as_str() > after))
             .cloned()
             .collect();
-        Ok(filtered
-            .into_iter()
-            .skip(offset.max(0) as usize)
-            .take(limit.max(0) as usize)
-            .collect())
+        source.sort_by(|left, right| left.identifier.cmp(&right.identifier));
+        source.truncate(limit.max(0) as usize);
+        Ok(source)
+    }
+
+    fn list_entry_cursor(&self, entry: &Self::ListEntry) -> String {
+        entry.identifier.clone()
     }
 
     fn list_entry_header(&self, entry: &Self::ListEntry) -> RecordHeader {
@@ -143,6 +150,7 @@ impl OaiProvider for ExampleProvider {
             datestamp: entry.datestamp.clone(),
             set_spec: entry.set_spec.clone(),
             about_xml: vec![],
+            deleted: false,
         }
     }
 
